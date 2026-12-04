@@ -1,14 +1,14 @@
 # Демонстрационный стенд AirGlove
 
-Распакуйте портативный ZIP для Windows 10/11 x64. Откройте PowerShell в распакованной папке. Стенд состоит из настольного приложения и ESP32-C3 с шестью датчиками. Приложение получает данные по USB и управляет Windows. Для этого сценария достаточно Windows-ПК с перчаткой. Для Poki и TikTok нужен интернет.
+Распакуйте портативный ZIP для Windows 10/11 x64. Стенд состоит из настольного приложения и ESP32-C3 с шестью датчиками. Приложение получает данные по USB и управляет Windows. Для Poki и TikTok нужен интернет.
 
 ## Запуск с перчаткой
 
 1. Если на ESP32-C3 ещё нет прошивки стенда, загрузите [AirGloveCheck](https://github.com/byTheTV/AirGlove/blob/main/tools/diagnostics/AirGloveCheck/AirGloveCheck.ino). Параметры Arduino IDE приведены в [руководстве по диагностике](https://github.com/byTheTV/AirGlove/blob/main/tools/diagnostics/README.md).
-2. Отключите питание от аккумулятора, подключите ESP32-C3 по USB и закройте Serial Monitor. Запустите:
+2. Отключите питание от аккумулятора, подключите ESP32-C3 по USB и закройте Serial Monitor. Дважды щёлкните `stand\Start-AirGlove.cmd`. Из PowerShell можно запустить так:
 
    ```powershell
-   .\stand\Start-AirGlove.ps1
+   .\stand\Start-AirGlove.cmd
    ```
 
    Чтобы указать порт вручную, добавьте `-Port COM3` с номером порта стенда.
@@ -20,9 +20,9 @@
 ## Запуск без перчатки
 
 ```powershell
-.\stand\Start-AirGlove.ps1 -Mode Replay
-.\stand\Start-AirGlove.ps1 -Mode Replay -Recording hand-tracking
-.\stand\Start-AirGlove.ps1 -Mode Simulator
+.\stand\Start-AirGlove.cmd -Mode Replay
+.\stand\Start-AirGlove.cmd -Mode Replay -Recording hand-tracking
+.\stand\Start-AirGlove.cmd -Mode Simulator
 ```
 
 Первая команда открывает запись игровых взмахов, вторая показывает движения кисти и пальцев, третья запускает встроенный симулятор. В этих режимах действия видны в предпросмотре AirGlove.
