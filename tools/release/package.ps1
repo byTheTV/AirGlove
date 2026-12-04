@@ -1,12 +1,14 @@
 ﻿[CmdletBinding()]
 param(
     [string] $NsisCompiler,
-    [switch] $PortableOnly
+    [switch] $PortableOnly,
+    [switch] $Stand,
+    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
+    [string] $Target = 'x86_64-pc-windows-msvc'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
-$target = 'x86_64-pc-windows-msvc'
 $cargo = (Get-Command cargo.exe -ErrorAction SilentlyContinue).Source
 if (-not $cargo) { $cargo = Join-Path $env:USERPROFILE '.cargo/bin/cargo.exe' }
 if (-not (Test-Path -LiteralPath $cargo)) { throw 'Install Rust for Windows (MSVC) before packaging AirGlove.' }
@@ -70,8 +72,14 @@ try {
         }
         [IO.File]::WriteAllText((Join-Path $stage 'THIRD-PARTY-NOTICES.txt'), $notices.ToString(), $bom)
 
-        $portable = Join-Path $output "AirGlove-$version-windows-x64.zip"
-        Compress-Archive -LiteralPath $program,(Join-Path $stage 'Readme.txt'),(Join-Path $stage 'THIRD-PARTY-NOTICES.txt') -DestinationPath $portable -Force
+        $zipContents = @($program, (Join-Path $stage 'Readme.txt'), (Join-Path $stage 'THIRD-PARTY-NOTICES.txt'))
+        $portableName = "AirGlove-$version-windows-x64"
+        if ($Stand) {
+            $zipContents += Join-Path $root 'stand'
+            $portableName += '-stand'
+        }
+        $portable = Join-Path $output "$portableName.zip"
+        Compress-Archive -LiteralPath $zipContents -DestinationPath $portable -Force
         $artifacts = @($portable)
         if (-not $PortableOnly) {
             $installer = Join-Path $output "AirGlove-$version-windows-x64-setup.exe"
@@ -83,7 +91,8 @@ try {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $artifact).Hash.ToLowerInvariant()
             "$hash  $([IO.Path]::GetFileName($artifact))"
         }
-        $checksums | Set-Content -LiteralPath (Join-Path $output "AirGlove-$version-SHA256.txt") -Encoding ascii
+        $checksumName = if ($Stand) { "$portableName-SHA256.txt" } else { "AirGlove-$version-SHA256.txt" }
+        $checksums | Set-Content -LiteralPath (Join-Path $output $checksumName) -Encoding ascii
         Get-Item -LiteralPath $artifacts
     } finally {
         $temporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'

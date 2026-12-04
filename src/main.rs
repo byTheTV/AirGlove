@@ -5,9 +5,11 @@
 
 mod app;
 mod audio;
+mod finger_calibration;
 mod gestures;
 mod input;
 mod motion;
+mod palm;
 mod profiles;
 mod protocol;
 mod simulation;
@@ -27,6 +29,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Source, &'static st
     let mut address = None;
     while let Some(arg) = args.next() {
         let next = match arg.to_str() {
+            Some("--simulator") => Source::Demo,
             Some("--ble") => Source::Bluetooth(String::new()),
             Some("--usb") => Source::Usb(String::new()),
             Some("--replay") => Source::Replay(PathBuf::from(
@@ -58,7 +61,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Source, &'static st
             }
             _ => {
                 return Err(
-                    "Доступные параметры: --usb [--port COM5], --ble [--address XX:XX:XX:XX:XX:XX], --replay файл",
+                    "Доступные параметры: --simulator, --usb [--port COM5], --ble [--address XX:XX:XX:XX:XX:XX], --replay файл",
                 );
             }
         };
@@ -68,6 +71,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Source, &'static st
     }
     match (source, port, address) {
         (None, None, None) => Ok(Source::Demo),
+        (Some(Source::Demo), None, None) => Ok(Source::Demo),
         (Some(Source::Usb(_)) | None, port, None) => Ok(Source::Usb(port.unwrap_or_default())),
         (Some(Source::Bluetooth(_)) | None, None, address) => {
             Ok(Source::Bluetooth(address.unwrap_or_default()))
@@ -78,7 +82,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Source, &'static st
 }
 
 fn main() -> std::process::ExitCode {
-    let source = match parse(std::env::args_os().skip(1)) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let launch_saved_usb = args.is_empty() && profiles::Profiles::load().data.usb_neutral.is_some();
+    let source = match parse(args) {
+        Ok(_) if launch_saved_usb => Source::Usb(String::new()),
         Ok(source) => source,
         Err(error) => {
             rfd::MessageDialog::new()

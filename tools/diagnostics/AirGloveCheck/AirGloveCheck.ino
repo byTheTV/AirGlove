@@ -23,6 +23,22 @@ constexpr const char* positions[] = {
 constexpr size_t sensorCount = sizeof(positions) / sizeof(positions[0]);
 uint8_t addresses[muxChannelCount] = {};
 bool busReady = false;
+constexpr uint32_t standardClockHz = 100000;
+constexpr uint32_t fastClockHz = 400000;
+constexpr unsigned long monitorPeriodMs = 12;
+constexpr unsigned long diagnosticPeriodMs = 250;
+unsigned long lastMonitorRequest = 0;
+bool monitoring = false;
+bool fastBus = false;
+bool muxReady = false;
+enum class RecoveryPhase { Idle, Power, Mode, Verify };
+struct Recovery {
+    uint8_t address = 0;
+    uint8_t failures = 0;
+    RecoveryPhase phase = RecoveryPhase::Idle;
+    unsigned long next = 0;
+};
+Recovery recovery[muxChannelCount];
 
 const char* channelLabel(size_t channel) {
     return channel < sensorCount ? positions[channel] : "reserve";
@@ -32,6 +48,41 @@ bool selectChannels(uint8_t mask) {
     Wire.beginTransmission(muxAddress);
     Wire.write(mask);
     return Wire.endTransmission() == 0;
+}
+
+bool restartBus() {
+    if (busReady) {
+        Wire.end();
+    }
+    fastBus = false;
+    pinMode(sdaPin, OUTPUT_OPEN_DRAIN);
+    pinMode(sclPin, OUTPUT_OPEN_DRAIN);
+    digitalWrite(sdaPin, HIGH);
+    digitalWrite(sclPin, HIGH);
+    delayMicroseconds(10);
+    // A target interrupted in the middle of a byte may still be driving SDA.
+    for (unsigned i = 0; i < 9 && !digitalRead(sdaPin) && digitalRead(sclPin); ++i) {
+        digitalWrite(sclPin, LOW);
+        delayMicroseconds(10);
+        digitalWrite(sclPin, HIGH);
+        delayMicroseconds(10);
+    }
+    if (digitalRead(sclPin)) {
+        digitalWrite(sclPin, LOW);
+        digitalWrite(sdaPin, LOW);
+        delayMicroseconds(10);
+        digitalWrite(sclPin, HIGH);
+        delayMicroseconds(10);
+        digitalWrite(sdaPin, HIGH);
+    }
+    pinMode(sdaPin, INPUT);
+    pinMode(sclPin, INPUT);
+    busReady = Wire.begin(sdaPin, sclPin, standardClockHz);
+    if (!busReady) {
+        return false;
+    }
+    Wire.setTimeOut(50);
+    return selectChannels(0);
 }
 
 bool writeRegister(uint8_t address, uint8_t reg, uint8_t value) {
@@ -72,18 +123,13 @@ bool configureSensor(uint8_t address) {
 }
 
 void scanSensors() {
-    for (uint8_t& address : addresses) {
-        address = 0;
+    for (size_t i = 0; i < muxChannelCount; ++i) {
+        addresses[i] = 0;
+        recovery[i] = {};
+        recovery[i].next = millis();
     }
-    if (!busReady) {
-        busReady = Wire.begin(sdaPin, sclPin, 100000);
-    }
-    if (!busReady) {
-        Serial.println("FAIL I2C init (SDA GPIO5, SCL GPIO4)");
-        return;
-    }
-    Wire.setTimeOut(50);
-    if (!selectChannels(0)) {
+    muxReady = (busReady && selectChannels(0)) || restartBus();
+    if (!muxReady) {
         Serial.println("FAIL TCA9548A at 0x70. Check 3V3, GND, SDA and SCL.");
         return;
     }
@@ -111,6 +157,7 @@ void scanSensors() {
             validId = true;
             if (configureSensor(address)) {
                 addresses[i] = address;
+                recovery[i].address = address;
                 if (!reserve) {
                     ++detected;
                 }
@@ -176,36 +223,100 @@ void testSensor(size_t channel) {
     Serial.println(restored ? "AMG restored" : "FAIL AMG restore. Send r to rescan.");
 }
 
-void printVector(const char* label, const uint8_t* bytes) {
-    int values[3];
-    for (size_t axis = 0; axis < 3; ++axis) {
-        const uint16_t raw = bytes[2 * axis] | (uint16_t(bytes[2 * axis + 1]) << 8);
-        values[axis] = raw < 0x8000 ? int(raw) : int(raw) - 0x10000;
-    }
-    Serial.printf(" %s=(%d,%d,%d)", label, values[0], values[1], values[2]);
+int signedWord(const uint8_t* bytes) {
+    const uint16_t raw = bytes[0] | (uint16_t(bytes[1]) << 8);
+    return raw < 0x8000 ? int(raw) : int(raw) - 0x10000;
 }
 
-void printReadings() {
-    bool attemptedRead = false;
+void recoverChannel(size_t i, unsigned long now) {
+    auto& state = recovery[i];
+    if (static_cast<int32_t>(now - state.next) < 0) {
+        return;
+    }
+    if (!selectChannels(1u << i)) {
+        state.phase = RecoveryPhase::Idle;
+        state.next = now + 1500;
+        return;
+    }
+    if (state.phase == RecoveryPhase::Idle) {
+        uint8_t id = 0;
+        const uint8_t first = state.address ? state.address : 0x28;
+        const uint8_t last = state.address ? first : 0x29;
+        for (uint8_t address = first; address <= last; ++address) {
+            if (readRegisters(address, chipIdReg, &id, 1) && id == chipId &&
+                writeRegister(address, modeReg, 0x00)) {
+                state.address = address;
+                state.phase = RecoveryPhase::Power;
+                state.next = now + 30;
+                return;
+            }
+        }
+    } else if (state.phase == RecoveryPhase::Power) {
+        if (writeRegister(state.address, pageReg, 0) && writeRegister(state.address, powerReg, 0)) {
+            state.phase = RecoveryPhase::Mode;
+            state.next = now + 15;
+            return;
+        }
+    } else if (state.phase == RecoveryPhase::Mode) {
+        if (writeRegister(state.address, modeReg, amgMode)) {
+            state.phase = RecoveryPhase::Verify;
+            state.next = now + 50;
+            return;
+        }
+    } else {
+        uint8_t mode = 0;
+        if (readRegisters(state.address, modeReg, &mode, 1) && (mode & 0x0F) == amgMode) {
+            addresses[i] = state.address;
+            state.failures = 0;
+            state.phase = RecoveryPhase::Idle;
+            return;
+        }
+    }
+    state.phase = RecoveryPhase::Idle;
+    state.next = now + 1500;
+}
+
+void printReadings(unsigned long stamp) {
+    // At most eight 100-byte ASCII lines plus a sweep boundary.
+    char buffer[832];
+    size_t used = 0;
     for (size_t i = 0; i < muxChannelCount; ++i) {
         if (!addresses[i]) {
             continue;
         }
-        attemptedRead = true;
-        const bool channelSelected = selectChannels(1u << i);
         uint8_t data[18]; // Page 0: ACC, MAG, GYR, six bytes each.
-        Serial.printf("CH%u %-7s", unsigned(i), channelLabel(i));
-        if (!channelSelected || !readRegisters(addresses[i], dataReg, data, sizeof(data))) {
-            Serial.println(" FAIL I2C read");
-            continue;
+        const auto readChannel = [&]() {
+            return selectChannels(1u << i) && readRegisters(addresses[i], dataReg, data, sizeof(data)) &&
+                (signedWord(data) || signedWord(data + 2) || signedWord(data + 4));
+        };
+        bool ok = readChannel();
+        if (!ok && fastBus) {
+            Wire.setClock(standardClockHz);
+            fastBus = false;
+            ok = readChannel();
         }
-        printVector("ACC", data);
-        printVector("GYR", data + 12);
-        printVector("MAG", data + 6);
-        Serial.println();
+        if (ok) {
+            recovery[i].failures = 0;
+            used += snprintf(
+                buffer + used, sizeof(buffer) - used,
+                "CH%u %-7s ACC=(%d,%d,%d) GYR=(%d,%d,%d) MAG=(%d,%d,%d)\n",
+                unsigned(i), channelLabel(i),
+                signedWord(data), signedWord(data + 2), signedWord(data + 4),
+                signedWord(data + 12), signedWord(data + 14), signedWord(data + 16),
+                signedWord(data + 6), signedWord(data + 8), signedWord(data + 10));
+        } else {
+            used += snprintf(buffer + used, sizeof(buffer) - used, "CH%u %-7s FAIL I2C read\n",
+                             unsigned(i), channelLabel(i));
+            if (++recovery[i].failures >= 3) {
+                addresses[i] = 0;
+                recovery[i].next = stamp + 100;
+            }
+        }
     }
-    if (attemptedRead) {
+    if (used > 0) {
         selectChannels(0);
+        used += snprintf(buffer + used, sizeof(buffer) - used, "#FRAME %lu\n", stamp);
+        Serial.write(reinterpret_cast<const uint8_t*>(buffer), used);
     }
 }
 } // namespace
@@ -221,15 +332,56 @@ void loop() {
     while (Serial.available()) {
         const int command = Serial.read();
         if (command == 'r' || command == 'R') {
+            if (fastBus) {
+                Wire.setClock(standardClockHz);
+                fastBus = false;
+            }
+            monitoring = false;
             scanSensors();
+        } else if (command == 'f') {
+            lastMonitorRequest = millis();
+            if (!monitoring && busReady) {
+                fastBus = Wire.setClock(fastClockHz);
+            }
+            monitoring = true;
         } else if (command >= '0' && command < '0' + int(muxChannelCount)) {
             testSensor(size_t(command - '0'));
         }
     }
     static unsigned long lastRead = 0;
-    if (millis() - lastRead >= 250) {
-        lastRead = millis();
-        printReadings();
+    const unsigned long now = millis();
+    if (now - lastMonitorRequest >= 4000) {
+        if (fastBus) {
+            Wire.setClock(standardClockHz);
+            fastBus = false;
+        }
+        monitoring = false;
     }
-    delay(5);
+    if (now - lastRead >= (monitoring ? monitorPeriodMs : diagnosticPeriodMs)) {
+        lastRead = now;
+        if (!muxReady) {
+            static unsigned long lastRetry = 0;
+            if (monitoring && now - lastRetry >= 1500) {
+                lastRetry = now;
+                scanSensors();
+            }
+            delay(1);
+            return;
+        }
+        printReadings(now);
+        // One background operation per sweep, so a missing channel doesn't pause the others.
+        static size_t probe = 0;
+        if (busReady && !addresses[probe] && (monitoring || recovery[probe].address)) {
+            recoverChannel(probe, millis());
+        }
+        probe = (probe + 1) % muxChannelCount;
+        bool configured = false;
+        for (const uint8_t address : addresses) {
+            configured |= address != 0;
+        }
+        if (!configured && !selectChannels(0)) {
+            muxReady = false;
+        }
+    }
+    delay(1);
 }

@@ -138,14 +138,46 @@ impl Fragments {
 
 static LEGACY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"^CH([0-5])\s+\w+\s+(?:FAIL I2C read|ACC=\((-?\d+),(-?\d+),(-?\d+)\)\s+GYR=\((-?\d+),(-?\d+),(-?\d+)\)\s+MAG=\((-?\d+),(-?\d+),(-?\d+)\))$"
+    r"^CH([0-7])\s+\w+\s+(?:FAIL I2C read|ACC=\((-?\d+),(-?\d+),(-?\d+)\)\s+GYR=\((-?\d+),(-?\d+),(-?\d+)\)\s+MAG=\((-?\d+),(-?\d+),(-?\d+)\))$"
 ).unwrap()
 });
 static MONITOR_TIME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s+->\s+").unwrap());
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum UsbLayout {
+    #[default]
+    Standard,
+    Palm6,
+    Palm7,
+    Custom([usize; CHANNELS]),
+}
+
+impl UsbLayout {
+    pub fn channels(self) -> [usize; CHANNELS] {
+        match self {
+            Self::Standard => [0, 1, 2, 3, 4, 5],
+            Self::Palm6 => [6, 1, 2, 3, 7, 5],
+            Self::Palm7 => [7, 1, 2, 3, 6, 5],
+            Self::Custom(channels) => channels,
+        }
+    }
+
+    pub fn assign(self, slot: usize, channel: usize) -> Self {
+        let mut channels = self.channels();
+        if let Some(other) = channels.iter().position(|&n| n == channel) {
+            channels.swap(slot, other);
+        } else {
+            channels[slot] = channel;
+        }
+        Self::Custom(channels)
+    }
+}
+
 #[derive(Default)]
 pub struct Lines {
+    layout: UsbLayout,
+    pub device_timed: bool,
     sequence: u16,
     stamp: u32,
     last_channel: Option<usize>,
@@ -153,8 +185,20 @@ pub struct Lines {
 }
 
 impl Lines {
+    pub fn with_layout(layout: UsbLayout) -> Self {
+        Self {
+            layout,
+            ..Self::default()
+        }
+    }
+
     pub fn feed(&mut self, line: &str, stamp: u32, timed: bool) -> Option<Frame> {
         let line = line.trim().trim_start_matches('\u{feff}');
+        if let Some(device_stamp) = line.strip_prefix("#FRAME ").and_then(|s| s.parse().ok()) {
+            self.device_timed = true;
+            self.stamp = device_stamp;
+            return Some(self.finish());
+        }
         if let Some(encoded) = line.strip_prefix("AG1 ") {
             return STANDARD
                 .decode(encoded)
@@ -163,6 +207,11 @@ impl Lines {
         }
         let fields = LEGACY.captures(line)?;
         let channel = fields[1].parse::<usize>().ok()?;
+        let slot = self
+            .layout
+            .channels()
+            .iter()
+            .position(|&raw| raw == channel)?;
         let sample = if fields.get(2).is_some() {
             let read = |i: usize| {
                 Some([
@@ -179,21 +228,30 @@ impl Lines {
         } else {
             None
         };
-        let complete = self
-            .last_channel
-            .is_some_and(|last| channel <= last || timed && stamp.wrapping_sub(self.stamp) >= 120)
-            .then(|| self.flush())
-            .flatten();
+        let boundary = self.last_channel.is_some_and(|last| {
+            channel <= last
+                || (!self.device_timed && timed && stamp.wrapping_sub(self.stamp) >= 120)
+        });
+        let complete = if boundary {
+            let previous = self.finish();
+            (!self.device_timed).then_some(previous)
+        } else {
+            None
+        };
         if self.last_channel.is_none() {
             self.stamp = stamp;
         }
         self.last_channel = Some(channel);
-        self.samples[channel] = sample;
+        self.samples[slot] = sample;
         complete
     }
 
     pub fn flush(&mut self) -> Option<Frame> {
-        self.last_channel.take()?;
+        (self.last_channel.is_some() && !self.device_timed).then(|| self.finish())
+    }
+
+    fn finish(&mut self) -> Frame {
+        self.last_channel = None;
         let frame = Frame {
             sequence: self.sequence,
             millis: self.stamp,
@@ -203,7 +261,7 @@ impl Lines {
             battery_mv: BATTERY_UNKNOWN,
         };
         self.sequence = self.sequence.wrapping_add(1);
-        Some(frame)
+        frame
     }
 }
 

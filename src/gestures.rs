@@ -1,6 +1,6 @@
 use crate::motion::Motion;
 
-pub const GESTURES: [(&str, &str); 12] = [
+pub const GESTURES: [(&str, &str); 14] = [
     ("tap_1", "Тап большим"),
     ("tap_2", "Тап указательным"),
     ("tap_3", "Тап средним"),
@@ -13,6 +13,8 @@ pub const GESTURES: [(&str, &str); 12] = [
     ("scroll_down", "Взмах кистью вниз"),
     ("thumb_index", "Удержание большого и указательного"),
     ("thumb_middle", "Удержание большого и среднего"),
+    ("swipe_left", "Взмах кистью влево"),
+    ("swipe_right", "Взмах кистью вправо"),
 ];
 
 #[derive(Default)]
@@ -63,11 +65,7 @@ impl Gestures {
             return None;
         };
         let (gyro, accel) = rates[0];
-        let angles: [f64; 5] = std::array::from_fn(|i| {
-            motion.directions[i + 1].map_or(0., |direction| {
-                (-direction.dot(up)).clamp(-1., 1.).asin().to_degrees()
-            })
-        });
+        let angles: [f64; 5] = std::array::from_fn(|i| motion.gesture_finger_angle(i, up));
         let angular: [f64; 5] =
             std::array::from_fn(|i| (rates[i + 1].0 - gyro).length().to_degrees());
         let impulse: [f64; 5] = std::array::from_fn(|i| (rates[i + 1].1 - accel).length());

@@ -56,6 +56,66 @@ fn fragmented_ble_telemetry_survives_mtu_23_and_drops_incomplete_frame() {
 }
 
 #[test]
+fn diagnostic_sweep_ends_without_waiting_for_the_next_usb_packet() {
+    use crate::protocol::Lines;
+    let mut lines = Lines::default();
+    let sensor = "CH0 hand ACC=(0,0,981) GYR=(0,0,0) MAG=(0,0,0)";
+    assert!(lines.feed(sensor, 200, false).is_none());
+    let first = lines.feed("#FRAME 85301", 400, false).unwrap();
+    assert_eq!((first.millis, first.valid()), (85301, 1));
+    assert!(lines.feed(sensor, 400, false).is_none());
+    assert!(lines.flush().is_none());
+    assert_eq!(
+        lines.feed("#FRAME 85326", 400, false).unwrap().millis,
+        85326
+    );
+    assert_eq!(lines.feed("#FRAME 85351", 400, false).unwrap().valid(), 0);
+}
+
+#[test]
+fn usb_layout_groups_raw_scan_before_assigning_fingers() {
+    use crate::protocol::{Lines, UsbLayout};
+    for (layout, palm, ring) in [(UsbLayout::Palm6, 6, 7), (UsbLayout::Palm7, 7, 6)] {
+        let mut lines = Lines::with_layout(layout);
+        for ch in [1, 2, 3, 5, 6, 7] {
+            let line = format!("CH{ch} reserve ACC=({ch},0,0) GYR=(0,0,0) MAG=(0,0,0)");
+            assert!(lines.feed(&line, 0, false).is_none());
+        }
+        let frame = lines
+            .feed("CH1 thumb ACC=(1,0,0) GYR=(0,0,0) MAG=(0,0,0)", 250, false)
+            .unwrap();
+        assert_eq!(
+            frame.samples.map(|s| s.unwrap().accel[0]),
+            [palm, 1, 2, 3, ring, 5]
+        );
+        assert_eq!(lines.flush().unwrap().valid(), 2);
+        assert_eq!(
+            lines.feed(PYTHON_FRAME, 0, false),
+            Some(simulation::frame(0, false))
+        );
+    }
+}
+
+#[test]
+fn custom_finger_channels_swap_persist_and_route_measurements() {
+    use crate::protocol::{Lines, UsbLayout};
+    let initial: UsbLayout = serde_json::from_str("\"Palm6\"").unwrap();
+    let layout = initial.assign(1, 7).assign(5, 0);
+    assert_eq!(layout.channels(), [6, 7, 2, 3, 1, 0]);
+    let stored = serde_json::to_string(&layout).unwrap();
+    let mut lines = Lines::with_layout(serde_json::from_str(&stored).unwrap());
+    for ch in 0..8 {
+        let line = format!("CH{ch} sensor ACC=({ch},0,0) GYR=(0,0,0) MAG=(0,0,0)");
+        assert!(lines.feed(&line, 0, false).is_none());
+    }
+    let mapped = lines.flush().unwrap();
+    assert_eq!(
+        mapped.samples.map(|s| s.unwrap().accel[0]),
+        [6, 7, 2, 3, 1, 0]
+    );
+}
+
+#[test]
 fn old_logs_keep_timestamps_failure_and_utf16() {
     let log = concat!(
         "23:59:59.950 -> CH0 Palm ACC=(0,0,981) GYR=(0,0,0) MAG=(450,0,275)\r\n",
@@ -99,6 +159,23 @@ fn demo_reproduces_desktop_gestures_and_requires_recalibration_after_loss() {
     assert_eq!(scroll, [true; 2]);
     assert_eq!(click, [true; 2]);
     assert!(!motion.ready());
+}
+
+#[test]
+fn brief_missing_finger_blocks_input_and_recovers_its_pose() {
+    let mut motion = Motion::default();
+    motion.calibrate();
+    for i in 0..70 {
+        motion.feed(simulation::frame(i, false), 1.);
+    }
+    let mut missing = simulation::frame(70, false);
+    missing.samples[4] = None;
+    motion.feed(missing, 1.);
+    assert!(!motion.ready());
+    assert!(motion.directions[4].is_none());
+    motion.feed(simulation::frame(71, false), 1.);
+    assert!(motion.ready());
+    assert!(motion.directions[4].is_some());
 }
 
 #[test]

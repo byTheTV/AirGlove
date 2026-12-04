@@ -1,5 +1,5 @@
 use crate::{
-    protocol::{Fragments, Frame, Lines, Recording, SERVICE, TELEMETRY},
+    protocol::{Fragments, Frame, Lines, Recording, SERVICE, TELEMETRY, UsbLayout},
     simulation,
 };
 use btleplug::{
@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use serialport::SerialPortType;
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -49,7 +49,11 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn start(source: Source, ctx: eframe::egui::Context) -> io::Result<Self> {
+    pub fn start(
+        source: Source,
+        ctx: eframe::egui::Context,
+        layout: UsbLayout,
+    ) -> io::Result<Self> {
         let (sender, events) = mpsc::sync_channel(64);
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Worker {
@@ -67,7 +71,7 @@ impl Stream {
                     }
                     Source::Replay(path) => worker.replay(path),
                     Source::Usb(port) => {
-                        worker.usb(&port);
+                        worker.usb(&port, layout);
                         Ok(())
                     }
                     Source::Bluetooth(address) => worker.bluetooth(&address),
@@ -184,7 +188,7 @@ impl Worker {
         Ok(())
     }
 
-    fn usb(&self, name: &str) {
+    fn usb(&self, name: &str, layout: UsbLayout) {
         while self.active() {
             let result = if name.is_empty() {
                 find_usb()
@@ -201,7 +205,9 @@ impl Worker {
                     {
                         Ok(mut serial) => {
                             self.emit(Event::Reset(format!("{port} открыт · ожидаю телеметрию")));
-                            let result = self.read_usb(&mut serial);
+                            let scan_on_silence = name.is_empty()
+                                || find_usb().ok().flatten().as_deref() == Some(port.as_str());
+                            let result = self.read_usb(&mut serial, layout, scan_on_silence);
                             if let Err(error) = result {
                                 self.emit(Event::Reset(format!("USB · {error}")));
                             }
@@ -216,13 +222,20 @@ impl Worker {
         }
     }
 
-    fn read_usb(&self, port: &mut impl Read) -> io::Result<()> {
-        let mut lines = Lines::default();
+    fn read_usb(
+        &self,
+        port: &mut (impl Read + Write),
+        layout: UsbLayout,
+        mut scan_on_silence: bool,
+    ) -> io::Result<()> {
+        let mut lines = Lines::with_layout(layout);
         let mut pending = Vec::new();
         let mut discarding = false;
         let mut buffer = [0; 512];
         let start = Instant::now();
         let mut last_frame = start;
+        let mut next_fast_request = start;
+        let mut mux_missing = false;
         while self.active() {
             let mut frame = None;
             match port.read(&mut buffer) {
@@ -235,13 +248,21 @@ impl Worker {
                 Ok(size) => {
                     for &byte in &buffer[..size] {
                         if byte == b'\n' {
-                            if !discarding
-                                && let Ok(line) = std::str::from_utf8(&pending)
-                                && let Some(value) =
+                            if !discarding && let Ok(line) = std::str::from_utf8(&pending) {
+                                if line.starts_with("FAIL TCA9548A") {
+                                    mux_missing = true;
+                                    self.emit(Event::Status(
+                                        "ESP на связи · мультиплексор TCA9548A не отвечает".into(),
+                                    ));
+                                } else if line.starts_with("OK TCA9548A") {
+                                    mux_missing = false;
+                                }
+                                if let Some(value) =
                                     lines.feed(line, start.elapsed().as_millis() as u32, false)
-                            {
-                                frame = Some(value);
-                                self.frame(value);
+                                {
+                                    frame = Some(value);
+                                    self.frame(value);
+                                }
                             }
                             pending.clear();
                             discarding = false;
@@ -269,12 +290,26 @@ impl Worker {
                 Err(error) => return Err(error),
             }
             if frame.is_some() {
+                scan_on_silence = false;
+                last_frame = Instant::now();
+                if lines.device_timed && last_frame >= next_fast_request {
+                    port.write_all(b"f")?;
+                    next_fast_request = last_frame + Duration::from_secs(1);
+                }
+            } else if scan_on_silence && start.elapsed() >= Duration::from_secs(2) {
+                port.write_all(b"r")?;
+                self.emit(Event::Status("Ищу датчики AirGloveCheck…".into()));
+                scan_on_silence = false;
                 last_frame = Instant::now();
             }
             if last_frame.elapsed() > Duration::from_secs(3) {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Телеметрия не поступает · повторяю подключение",
+                    if mux_missing {
+                        "ESP на связи · мультиплексор TCA9548A не отвечает"
+                    } else {
+                        "Телеметрия не поступает · повторяю подключение"
+                    },
                 ));
             }
         }
